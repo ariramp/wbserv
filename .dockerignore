@@ -1,0 +1,8 @@
+.git
+.env
+logs
+exchange
+explore
+*.log
+/wbserv
+/fakewb

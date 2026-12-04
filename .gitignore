@@ -1,0 +1,13 @@
+# secrets
+.env
+
+# runtime
+logs/
+exchange/*
+!exchange/.gitkeep
+explore/
+*.log
+
+# binaries
+/wbserv
+/fakewb

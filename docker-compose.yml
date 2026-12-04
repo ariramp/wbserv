@@ -1,0 +1,18 @@
+services:
+  wbserv:
+    build: .
+    env_file: .env
+    environment:
+      # Paths inside the container; they win over the same keys in .env.
+      STOCKS_FILE: /data/exchange/stocks.csv
+      LOG_DIR: /app/logs
+      HTTP_ADDR: 0.0.0.0:8080
+      TZ: Europe/Moscow
+    volumes:
+      # Exchange folder of the warehouse program. Read only: the service never writes there.
+      - ${EXCHANGE_DIR:-./exchange}:/data/exchange:ro
+      - ./logs:/app/logs
+    ports:
+      # The status page has no login, so it is published on localhost only.
+      - "127.0.0.1:${STATUS_PORT:-8080}:8080"
+    restart: unless-stopped

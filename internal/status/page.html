@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="15">
+<title>Остатки WB — статус</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --text:#1d2330; --muted:#6b7280; --line:#e5e7eb;
+          --ok:#15803d; --warn:#b45309; --err:#b91c1c; --info:#2563eb; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:1180px; margin:0 auto; padding:24px 20px 48px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  h2 { font-size:16px; margin:0 0 12px; }
+  .sub { color:var(--muted); margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px 18px; margin-bottom:16px; }
+  .alert { border-radius:10px; padding:12px 16px; margin-bottom:10px; border:1px solid; }
+  .alert.error { background:#fef2f2; border-color:#fecaca; color:var(--err); }
+  .alert.warning { background:#fffbeb; border-color:#fde68a; color:var(--warn); }
+  .alert small { color:var(--muted); display:block; margin-top:2px; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-weight:600; font-size:13px; }
+  .b-ok { background:#dcfce7; color:var(--ok); } .b-partial,.b-needs_confirmation,.b-dry_run { background:#fef3c7; color:var(--warn); }
+  .b-file_problem,.b-wb_error { background:#fee2e2; color:var(--err); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; margin-top:14px; }
+  .stat { border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .stat b { display:block; font-size:22px; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--muted); font-size:12px; }
+  .stat.err b { color:var(--err); } .stat.warn b { color:var(--warn); } .stat.ok b { color:var(--ok); }
+  .meta { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; }
+  .meta dt { color:var(--muted); } .meta dd { margin:0; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; white-space:nowrap; }
+  td.num { font-variant-numeric:tabular-nums; text-align:right; white-space:nowrap; }
+  td.mono { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  details summary { cursor:pointer; font-weight:600; }
+  details { margin-top:4px; }
+  form { display:inline; }
+  button { font:inherit; padding:7px 14px; border-radius:8px; border:1px solid var(--line); background:#fff; cursor:pointer; }
+  button.primary { background:var(--text); color:#fff; border-color:var(--text); }
+  .muted { color:var(--muted); }
+  .sev-error { color:var(--err); font-weight:600; } .sev-warning { color:var(--warn); } .sev-info { color:var(--info); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Остатки на Wildberries</h1>
+  <div class="sub">
+    {{with .Info.Seller}}{{.}} · {{end}}склад: {{if .Info.Warehouse}}{{.Info.Warehouse}}{{else}}{{.Info.WarehouseID}}{{end}} ·
+    файл: <span class="mono">{{.Info.StocksFile}}</span> · проход каждые {{dur .Info.Interval}}
+    {{if .Info.DryRun}} · <b>пробный режим, на WB ничего не отправляется</b>{{end}}
+  </div>
+
+  {{range .Alerts}}
+    <div class="alert {{.Level}}">{{.Message}}<small>с {{t .Since}}</small></div>
+  {{end}}
+
+  {{with .Last}}
+  <div class="card">
+    <h2>Последний проход: <span class="badge b-{{.Outcome}}">{{outcome .Outcome}}</span></h2>
+    <dl class="meta">
+      <dt>Время</dt><dd>{{t .StartedAt}} — {{t .FinishedAt}} ({{dur .Duration}}){{with .Mode}}, {{mode .}}{{end}}</dd>
+      {{with .File}}<dt>Файл</dt><dd>{{.Rows}} строк, изменён {{t .ModTime}}</dd>{{end}}
+      <dt>Запросов к WB</dt><dd>{{.Counts.Requests}}</dd>
+      {{with .Message}}<dt>Сообщение</dt><dd>{{.}}</dd>{{end}}
+    </dl>
+    <div class="grid">
+      <div class="stat"><b>{{.Counts.Managed}}</b><span>размеров под управлением</span></div>
+      <div class="stat"><b>{{.Counts.Planned}}</b><span>отличались, к отправке</span></div>
+      <div class="stat ok"><b>{{.Counts.Updated}}</b><span>обновлено и проверено</span></div>
+      <div class="stat {{if .Counts.Failed}}err{{end}}"><b>{{.Counts.Failed}}</b><span>не прошли</span></div>
+      <div class="stat {{if .Counts.NotSent}}warn{{end}}"><b>{{.Counts.NotSent}}</b><span>отложены до следующего прохода</span></div>
+      <div class="stat {{if .Counts.Skipped}}warn{{end}}"><b>{{.Counts.Skipped}}</b><span>ошибка в файле, не трогали</span></div>
+      <div class="stat"><b>{{.Counts.NotOnWB}}</b><span>баркодов файла нет на WB</span></div>
+      <div class="stat"><b>{{.Counts.NotInFile}}</b><span>на складе WB, но не в файле</span></div>
+    </div>
+  </div>
+  {{end}}
+
+  <div class="card">
+    <form method="post" action="/run"><button>Запустить проход сейчас</button></form>
+    <span class="muted">
+      {{if .Running}}идёт проход…{{else}}следующий проход: {{tp .NextPassAt}}{{end}}
+      · последний успешный: {{tp .LastSuccessAt}}
+    </span>
+  </div>
+
+  {{with .Last}}{{with .Plan}}
+  <div class="card">
+    <h2>План изменений</h2>
+    <p>Изменится {{.Changes}} из {{.Managed}} размеров, обнулится {{.Zeroing}}.
+       Пороги: не больше {{pct .MaxChangeShare}} изменений и {{pct .MaxZeroShare}} обнулений за проход.</p>
+    {{if eq $.Last.Outcome "needs_confirmation"}}
+      <form method="post" action="/confirm"><button class="primary">Подтвердить и отправить</button></form>
+      <span class="muted">или запустите сервис с флагом <code>-confirm</code></span>
+    {{end}}
+    <details><summary>Первые {{len .Sample}} изменений</summary>
+      <table><tr><th>chrtId</th><th>Артикул</th><th>Размер</th><th>Сейчас</th><th>Станет</th></tr>
+      {{range .Sample}}<tr><td class="mono">{{.ChrtID}}</td><td>{{.VendorCode}}</td><td>{{.Size}}</td><td class="num">{{n .From}}</td><td class="num">{{.To}}</td></tr>{{end}}
+      </table>
+    </details>
+  </div>
+  {{end}}{{end}}
+
+  {{with .Last}}
+  {{$errs := .IssuesBy "error"}}{{$warns := .IssuesBy "warning"}}{{$infos := .IssuesBy "info"}}
+  <div class="card">
+    <h2>Что не прошло ({{len $errs}})</h2>
+    {{if $errs}}
+    <table>
+      <tr><th>Баркод</th><th>Артикул</th><th>Размер</th><th>Строка</th><th>В файле</th><th>Отправили</th><th>На WB</th><th>Этап</th><th>Причина</th></tr>
+      {{range $errs}}<tr><td class="mono">{{.Barcode}}</td><td>{{.VendorCode}}</td><td>{{.Size}}</td><td class="num">{{if .Line}}{{.Line}}{{end}}</td>
+        <td class="mono">{{.FileValue}}</td><td class="num">{{n .Sent}}</td><td class="num">{{n .OnWB}}</td><td>{{stage .Stage}}</td><td>{{.Reason}}</td></tr>{{end}}
+    </table>
+    {{else}}<p class="muted">Ошибок нет.</p>{{end}}
+  </div>
+
+  {{if $warns}}
+  <div class="card">
+    <h2>Отправлено с поправкой или отложено ({{len $warns}})</h2>
+    <table>
+      <tr><th>Баркод</th><th>Артикул</th><th>Размер</th><th>Строка</th><th>В файле</th><th>Отправили</th><th>Этап</th><th>Что произошло</th></tr>
+      {{range $warns}}<tr><td class="mono">{{.Barcode}}</td><td>{{.VendorCode}}</td><td>{{.Size}}</td><td class="num">{{if .Line}}{{.Line}}{{end}}</td>
+        <td class="mono">{{.FileValue}}</td><td class="num">{{n .Sent}}</td><td>{{stage .Stage}}</td><td>{{.Reason}}</td></tr>{{end}}
+    </table>
+  </div>
+  {{end}}
+
+  <div class="card">
+    <h2>Справочно</h2>
+    {{if $infos}}
+    <details><summary>Пояснения ({{len $infos}}): повторы строк, размеры с несколькими баркодами</summary>
+      <table>{{range $infos}}<tr><td class="mono">{{.Barcode}}</td><td>{{.VendorCode}}</td><td>{{.Size}}</td><td>{{.Reason}}</td></tr>{{end}}</table>
+    </details>
+    {{end}}
+    <details><summary>Баркоды из файла, которых нет на WB ({{len .NotOnWB}}) — не отправляются</summary>
+      <table><tr><th>Баркод</th><th>Строка</th><th>Остаток в файле</th></tr>
+      {{range .NotOnWB}}<tr><td class="mono">{{.Barcode}}</td><td class="num">{{.Line}}</td><td class="num">{{n .Amount}}</td></tr>{{end}}</table>
+    </details>
+    <details><summary>Есть остаток на складе WB, но нет в файле ({{len .NotInFile}}) — не трогаем{{with .NotInFileAt}}, по сверке {{tp .}}{{end}}</summary>
+      <table><tr><th>Баркоды</th><th>Артикул</th><th>Размер</th><th>chrtId</th><th>Остаток на WB</th></tr>
+      {{range .NotInFile}}<tr><td class="mono">{{.Barcode}}</td><td>{{.VendorCode}}</td><td>{{.Size}}</td><td class="mono">{{.ChrtID}}</td><td class="num">{{n .Amount}}</td></tr>{{end}}</table>
+    </details>
+  </div>
+  {{else}}
+  <div class="card muted">Проходов ещё не было.</div>
+  {{end}}
+
+  <p class="muted">JSON: <a href="/api/status">/api/status</a> · подробный лог запросов к WB: logs/http.log</p>
+</main>
+</body>
+</html>
