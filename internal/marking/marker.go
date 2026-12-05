@@ -68,12 +68,14 @@ type savedSupply struct {
 }
 
 type item struct {
-	o       wb.Order
-	st      wb.OrderStatus
-	row     *status.MarkedOrder
-	have    string // sgtin already on WB
-	inSup   bool   // confirm on WB, or added by us in this pass
-	addFail bool
+	o        wb.Order
+	st       wb.OrderStatus
+	row      *status.MarkedOrder
+	have     string // sgtin already on WB
+	decision string // WB's decision on the sgtin key: filled | required | invalid | ...
+	sent     string // code attached in this pass, to be read back
+	inSup    bool   // confirm on WB, or added by us in this pass
+	addFail  bool
 }
 
 // Pass handles marked orders using a fresh snapshot of orders.
@@ -160,9 +162,11 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 			byID[mt.ID] = mt
 		}
 		for _, it := range items {
-			if v := byID[it.o.ID].Value("sgtin"); v != "" {
-				it.have = v
-				used[Key(v)] = it.o.ID
+			d := sgtinDetail(byID[it.o.ID])
+			it.decision = d.Decision
+			if d.Value != nil && *d.Value != "" {
+				it.have = *d.Value
+				used[Key(it.have)] = it.o.ID
 			}
 		}
 	}
@@ -252,7 +256,11 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 		row := it.row
 		if it.have != "" {
 			row.Code = Display(it.have)
-			row.Action = joinAction(row.Action, "код уже закреплён")
+			row.Action = joinAction(row.Action, "код уже закреплён (decision="+it.decision+")")
+			if it.decision == "invalid" {
+				row.Error = "WB отклонил закреплённый код (decision=invalid) — задание не уедет, нужен другой код"
+				fail(fmt.Sprintf("invalid-%d", it.o.ID), fmt.Sprintf("Задание %d (%s %s): %s.", it.o.ID, it.o.Article, row.Size, row.Error))
+			}
 			continue
 		}
 		if !it.inSup {
@@ -280,9 +288,11 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 			continue
 		}
 		used[Key(c.Value)] = it.o.ID
+		it.sent = c.Value
 		row.Code = Display(c.Value)
-		row.Action = joinAction(row.Action, "код закреплён")
+		row.Action = joinAction(row.Action, "код отправлен")
 	}
+	m.verify(ctx, items, fail)
 	for _, it := range items {
 		rep.Orders = append(rep.Orders, *it.row)
 	}
@@ -298,6 +308,62 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 	case m.opt.DryRun:
 		rep.Message = "Пробный режим (DRY_RUN): поставки, задания и коды не менялись — показано, что было бы сделано."
 	}
+}
+
+// verify reads metadata back after attaching codes: WB may answer 204 and
+// still not keep the code, or keep it and mark it invalid.
+func (m *Marker) verify(ctx context.Context, items []*item, fail func(key, msg string)) {
+	var sent []*item
+	for _, it := range items {
+		if it.sent != "" {
+			sent = append(sent, it)
+		}
+	}
+	if len(sent) == 0 {
+		return
+	}
+	ids := make([]int64, len(sent))
+	for i, it := range sent {
+		ids[i] = it.o.ID
+	}
+	metas, err := m.wb.OrdersMeta(ctx, ids)
+	if err != nil {
+		for _, it := range sent {
+			it.row.Error = "код отправлен, но проверить его не удалось: " + err.Error() + " — проверим на следующем проходе"
+		}
+		fail("verify", "Коды маркировки отправлены, но проверить их не удалось: "+err.Error())
+		return
+	}
+	byID := map[int64]wb.OrderMeta{}
+	for _, mt := range metas {
+		byID[mt.ID] = mt
+	}
+	for _, it := range sent {
+		d := sgtinDetail(byID[it.o.ID])
+		key := fmt.Sprintf("verify-%d", it.o.ID)
+		switch {
+		case d.Value == nil || *d.Value == "":
+			it.row.Error = "WB ответил успешно, но код не сохранил (decision=" + d.Decision + ") — повторим на следующем проходе"
+		case *d.Value != it.sent:
+			it.row.Error = "на WB у задания другой код: " + Display(*d.Value)
+		case d.Decision == "invalid":
+			key = fmt.Sprintf("invalid-%d", it.o.ID) // same key as on later passes: one notification
+			it.row.Error = "WB отклонил закреплённый код (decision=invalid) — задание не уедет, нужен другой код"
+		default:
+			it.row.Action = joinAction(it.row.Action, "проверено: decision="+d.Decision)
+			continue
+		}
+		fail(key, fmt.Sprintf("Задание %d (%s %s): %s.", it.o.ID, it.o.Article, it.row.Size, it.row.Error))
+	}
+}
+
+func sgtinDetail(m wb.OrderMeta) wb.MetaDetail {
+	for _, d := range m.MetaDetails {
+		if d.Key == "sgtin" {
+			return d
+		}
+	}
+	return wb.MetaDetail{Key: "sgtin"}
 }
 
 func (m *Marker) fillCodes(rep *status.MarkingReport, codes []Code, used map[string]int64, cat *catalog.Catalog) {

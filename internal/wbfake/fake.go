@@ -49,7 +49,15 @@ type Server struct {
 	calls       []Call
 	orders      []*FakeOrder
 	supplies    map[string][]int64
+	badCodes    map[string]bool // attached, but WB marks them invalid
+	dropSgtin   map[int64]bool  // PUT answers 204, the code is not stored
 }
+
+// RejectCode: the code is attached, but WB marks it invalid (decision=invalid).
+func (s *Server) RejectCode(code string) { s.mu.Lock(); s.badCodes[code] = true; s.mu.Unlock() }
+
+// DropSgtin: PUT sgtin for the order answers 204 but stores nothing.
+func (s *Server) DropSgtin(orderID int64) { s.mu.Lock(); s.dropSgtin[orderID] = true; s.mu.Unlock() }
 
 // FakeOrder is an assembly order with its statuses and attached code.
 type FakeOrder struct {
@@ -114,6 +122,8 @@ func New(token string, cards []wb.Card, warehouses []wb.Warehouse) *Server {
 		rejectAnon:  map[int64]bool{},
 		silent:      map[int64]bool{},
 		supplies:    map[string][]int64{},
+		badCodes:    map[string]bool{},
+		dropSgtin:   map[int64]bool{},
 	}
 	for _, w := range warehouses {
 		s.stocks[w.ID] = map[int64]int{}
@@ -328,6 +338,9 @@ func (s *Server) ordersMeta(w http.ResponseWriter, body []byte) {
 			if o.Sgtin != "" {
 				v := o.Sgtin
 				d.Value, d.Decision = &v, "filled"
+				if s.badCodes[v] {
+					d.Decision = "invalid"
+				}
 			}
 			m.MetaDetails = append(m.MetaDetails, d)
 		}
@@ -395,7 +408,9 @@ func (s *Server) setSgtin(w http.ResponseWriter, id int64, body []byte) {
 	case o.Sgtin != "":
 		problem(w, http.StatusConflict, "conflict", "sgtin is already set")
 	default:
-		o.Sgtin = req.Sgtins[0]
+		if !s.dropSgtin[id] {
+			o.Sgtin = req.Sgtins[0]
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

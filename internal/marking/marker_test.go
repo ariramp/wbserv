@@ -2,6 +2,7 @@ package marking
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http/httptest"
@@ -191,5 +192,85 @@ func TestLoadCodesKeepsGS(t *testing.T) {
 	}
 	if cs[3].Err == "" {
 		t.Errorf("a code without GS must be an error")
+	}
+}
+
+func TestRejectedOrLostCodeIsAnError(t *testing.T) {
+	e := newEnv(t, false)
+	e.fake.RejectCode("0102087170043806" + "21GNtkEQkg4na3M" + GS + "93H83u") // order 1
+	e.fake.DropSgtin(3)                                                       // order 3: 204, nothing stored
+	r := e.pass()
+	byID := map[int64]status.MarkedOrder{}
+	for _, o := range r.Orders {
+		byID[o.OrderID] = o
+	}
+	if o := byID[1]; !strings.Contains(o.Error, "decision=invalid") {
+		t.Errorf("order 1: %+v", o)
+	}
+	if o := byID[3]; !strings.Contains(o.Error, "не сохранил") {
+		t.Errorf("order 3: %+v", o)
+	}
+	msgs := strings.Join(e.note.msgs, "\n")
+	if !strings.Contains(msgs, "Задание 1 ") || !strings.Contains(msgs, "Задание 3 ") {
+		t.Errorf("notifications:\n%s", msgs)
+	}
+
+	// Next pass: the rejected code stays an error (read from WB), notified once;
+	// the lost one is attached again.
+	before := len(e.note.msgs)
+	r = e.pass()
+	for _, o := range r.Orders {
+		if o.OrderID == 1 && !strings.Contains(o.Error, "decision=invalid") {
+			t.Errorf("order 1 on the next pass: %+v", o)
+		}
+	}
+	if e.fake.Count("PUT", "/api/v3/orders/3/meta/sgtin") != 2 {
+		t.Errorf("lost code of order 3 must be sent again")
+	}
+	if len(e.note.msgs) != before {
+		t.Errorf("repeated notifications: %v", e.note.msgs[before:])
+	}
+}
+
+// The code goes to WB exactly as the line of the customer's file: 38 bytes,
+// GS (0x1D) inside, no spaces, no CR.
+func TestSGTINBodyIsExactFileLine(t *testing.T) {
+	raw, err := os.ReadFile("../../exchange/marking_codes.txt")
+	if err != nil {
+		t.Skip("no codes file:", err)
+	}
+	var line string
+	for _, l := range strings.Split(string(raw), "\r\n") {
+		if strings.HasPrefix(l, "0102087170043806") {
+			line = l
+		}
+	}
+	if line == "" {
+		t.Skip("no TS-0138 M code in the file")
+	}
+	e := newEnv(t, false)
+	e.m.opt.CodesFile = "../../exchange/marking_codes.txt"
+	e.pass()
+	var body string
+	for _, c := range e.fake.Calls() {
+		if c.Method == "PUT" && c.Path == "/api/v3/orders/1/meta/sgtin" {
+			body = c.Body
+		}
+	}
+	var req struct {
+		Sgtins []string `json:"sgtins"`
+	}
+	if err := json.Unmarshal([]byte(body), &req); err != nil || len(req.Sgtins) != 1 {
+		t.Fatalf("body %q: %v", body, err)
+	}
+	got := req.Sgtins[0]
+	t.Logf("строка файла: len=%d %q", len(line), line)
+	t.Logf("тело запроса: %s", body)
+	t.Logf("код в запросе: len=%d %q", len(got), got)
+	if got != line || len(got) != 38 || strings.Count(got, GS) != 1 || strings.ContainsAny(got, " \r\n\t") {
+		t.Errorf("code changed on the way: %q, want %q", got, line)
+	}
+	if o := e.fake.Order(1); o.Sgtin != line {
+		t.Errorf("stored %q", o.Sgtin)
 	}
 }
