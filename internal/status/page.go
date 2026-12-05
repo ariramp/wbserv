@@ -56,7 +56,7 @@ var funcs = template.FuncMap{
 		return map[string]string{"reconcile": "сверка с WB", "incremental": "только изменения"}[m]
 	},
 	"stage": func(s string) string {
-		return map[string]string{"file": "файл", "catalog": "каталог", "send": "отправка", "verify": "проверка"}[s]
+		return map[string]string{"file": "файл", "catalog": "каталог", "send": "отправка", "verify": "проверка", "orders": "задания"}[s]
 	},
 }
 
@@ -69,7 +69,7 @@ type Actions struct {
 }
 
 // Handler serves the status page, /api/status, /healthz and the buttons.
-func Handler(store *Store, act Actions) http.Handler {
+func Handler(store *Board, act Actions) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		snap := store.Snapshot()

@@ -24,6 +24,7 @@ import (
 
 	"github.com/ariramp/wbserv/internal/catalog"
 	"github.com/ariramp/wbserv/internal/notify"
+	"github.com/ariramp/wbserv/internal/orders"
 	"github.com/ariramp/wbserv/internal/status"
 	"github.com/ariramp/wbserv/internal/stockfile"
 	"github.com/ariramp/wbserv/internal/wb"
@@ -31,14 +32,17 @@ import (
 
 // Options of the sync.
 type Options struct {
-	WarehouseID  int64
-	StocksFile   string
-	FilePolicy   stockfile.Policy
-	MultiBarcode string // several barcodes of one size: sum | min | max | skip
-	Settle       time.Duration
-	BatchSize    int
-	Verify       bool
-	DryRun       bool
+	WarehouseID int64
+	// WarehouseName is the warehouse as written in the stocks file ("" for
+	// the old two-column file).
+	WarehouseName string
+	StocksFile    string
+	FilePolicy    stockfile.Policy
+	MultiBarcode  string // several barcodes of one size: sum | min | max | skip
+	Settle        time.Duration
+	BatchSize     int
+	Verify        bool
+	DryRun        bool
 
 	CatalogRefresh    time.Duration
 	ReconcileInterval time.Duration // 0: compare with WB only at start
@@ -85,6 +89,18 @@ type Syncer struct {
 	active      map[string]string // alert key -> kind we already notified about
 	unstable    int
 	wbFails     int
+
+	in *passInput // set by Group before every pass; nil: standalone syncer
+}
+
+// passInput is what a Group reads once per pass for all warehouses.
+type passInput struct {
+	file      *stockfile.File
+	fileErr   error
+	sole      bool // the only managed warehouse: an old-format file belongs to it
+	extra     []stockfile.Issue
+	orders    *orders.Snapshot
+	ordersErr error
 }
 
 // New creates a syncer.
@@ -157,7 +173,8 @@ func (s *Syncer) RunPass(ctx context.Context) *status.Report {
 	s.store.SetRunning(true)
 	defer s.store.SetRunning(false)
 
-	rep := &status.Report{StartedAt: time.Now(), DryRun: s.opt.DryRun, Issues: []status.ItemIssue{}}
+	rep := &status.Report{StartedAt: time.Now(), DryRun: s.opt.DryRun, Issues: []status.ItemIssue{},
+		Warehouse: s.opt.WarehouseName, WarehouseID: s.opt.WarehouseID}
 	before := s.wb.Requests()
 	s.run(ctx, rep)
 	rep.FinishedAt = time.Now()
@@ -181,7 +198,7 @@ func (s *Syncer) RunPass(ctx context.Context) *status.Report {
 
 func (s *Syncer) run(ctx context.Context, rep *status.Report) {
 	// 1. The file comes first: if it is not usable, WB is not touched at all.
-	f, err := stockfile.Read(s.opt.StocksFile, s.opt.Settle, s.opt.FilePolicy)
+	f, err := s.readFile()
 	if err == nil && s.lastRows > 0 && s.opt.MinRowsShare > 0 &&
 		float64(f.DataRows) < s.opt.MinRowsShare*float64(s.lastRows) {
 		err = fmt.Errorf("%w: в файле %d строк, а в прошлый раз было %d — похоже, выгрузка оборвалась",
@@ -214,7 +231,18 @@ func (s *Syncer) run(ctx context.Context, rep *status.Report) {
 		return
 	}
 	s.addFileIssues(f, rep)
+	if s.in != nil && len(s.in.extra) > 0 {
+		s.addFileIssues(&stockfile.File{Issues: s.in.extra}, rep)
+	}
 	d := s.buildDesired(f, rep)
+	if s.in != nil {
+		if s.in.ordersErr != nil {
+			s.wbProblem(ctx, rep, fmt.Errorf("не удалось прочитать сборочные задания (%w) — остатки не отправляю: "+
+				"без них WB может продать то, что уже заказано", s.in.ordersErr))
+			return
+		}
+		s.subtractOrders(d, rep)
+	}
 	if n := countSev(rep.Issues, status.SevError); n > 0 {
 		s.setAlert(ctx, "rows", "rows", "warning", fmt.Sprintf(
 			"Часть товаров не обновляется из-за ошибок в данных (%d) — список на странице статуса.", n), true)
@@ -321,6 +349,51 @@ func (s *Syncer) run(ctx context.Context, rep *status.Report) {
 	s.clearAlert(ctx, "wb", "Связь с WB восстановлена, остатки обновляются.")
 	if reconcile {
 		s.reconciled = time.Now()
+	}
+}
+
+// readFile returns this warehouse's part of the stocks file.
+func (s *Syncer) readFile() (*stockfile.File, error) {
+	var f *stockfile.File
+	var err error
+	sole := true
+	if s.in != nil {
+		f, err, sole = s.in.file, s.in.fileErr, s.in.sole
+	} else {
+		f, err = stockfile.Read(s.opt.StocksFile, s.opt.Settle, s.opt.FilePolicy)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if f.Warehouses == nil {
+		if !sole {
+			return nil, fmt.Errorf("%w: в файле нет колонки «склад», а складов настроено несколько — непонятно, чьи это остатки", stockfile.ErrBroken)
+		}
+		return f, nil
+	}
+	p := f.Part(s.opt.WarehouseName)
+	if p == nil {
+		return nil, fmt.Errorf("%w: в выгрузке нет строк склада «%s» (в файле склады: %s; соответствие задаёт WB_WAREHOUSES)",
+			stockfile.ErrEmpty, s.opt.WarehouseName, strings.Join(f.WarehouseNames(), ", "))
+	}
+	return p, nil
+}
+
+// subtractOrders: desired = file amount - active orders of this warehouse, not below 0.
+func (s *Syncer) subtractOrders(d desired, rep *status.Report) {
+	snap := s.in.orders
+	active, other := snap.Count(s.opt.WarehouseID)
+	rep.Counts.ActiveOrders, rep.Counts.OtherOrders = active, other
+	for id, n := range snap.Reserved(s.opt.WarehouseID) {
+		amt, ok := d.amount[id]
+		if !ok {
+			continue
+		}
+		left := max(amt-n, 0)
+		d.amount[id] = left
+		rep.Counts.Reserved += amt - left
+		rep.Issues = append(rep.Issues, s.issue(id, status.SevInfo, "orders", fmt.Sprintf(
+			"в файле %d, в активных сборочных заданиях %d — на WB %d", amt, n, left), &left, nil))
 	}
 }
 
@@ -612,7 +685,11 @@ func (s *Syncer) notify(ctx context.Context, msg string) {
 	}
 	nctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	_ = s.note.Notify(nctx, "wbserv: "+msg)
+	prefix := "wbserv: "
+	if s.opt.WarehouseName != "" {
+		prefix = "wbserv [" + s.opt.WarehouseName + "]: "
+	}
+	_ = s.note.Notify(nctx, prefix+msg)
 }
 
 func (s *Syncer) issue(id int64, sev, stage, reason string, sent, onWB *int) status.ItemIssue {

@@ -41,13 +41,16 @@
   button.primary { background:var(--text); color:#fff; border-color:var(--text); }
   .muted { color:var(--muted); }
   .sev-error { color:var(--err); font-weight:600; } .sev-warning { color:var(--warn); } .sev-info { color:var(--info); }
+  h1.wh { margin-top:32px; border-top:2px solid var(--line); padding-top:16px; font-size:20px; }
 </style>
 </head>
 <body>
 <main>
-  <h1>Остатки на Wildberries</h1>
+  <h1>Остатки и маркировка на Wildberries</h1>
+  {{range .Warehouses}}{{$w := .}}
+  <h1 class="wh">Склад {{if .Info.Warehouse}}«{{.Info.Warehouse}}» {{end}}{{.Info.WarehouseID}}</h1>
   <div class="sub">
-    {{with .Info.Seller}}{{.}} · {{end}}склад: {{if .Info.Warehouse}}{{.Info.Warehouse}}{{else}}{{.Info.WarehouseID}}{{end}} ·
+    {{with .Info.Seller}}{{.}} · {{end}}склад WB {{.Info.WarehouseID}}{{with .Info.Warehouse}} (в выгрузке «{{.}}»){{end}} ·
     файл: <span class="mono">{{.Info.StocksFile}}</span> · проход каждые {{dur .Info.Interval}}
     {{if .Info.DryRun}} · <b>пробный режим, на WB ничего не отправляется</b>{{end}}
   </div>
@@ -91,7 +94,7 @@
     <h2>План изменений</h2>
     <p>Изменится {{.Changes}} из {{.Managed}} размеров, обнулится {{.Zeroing}}.
        Пороги: не больше {{pct .MaxChangeShare}} изменений и {{pct .MaxZeroShare}} обнулений за проход.</p>
-    {{if eq $.Last.Outcome "needs_confirmation"}}
+    {{if eq $w.Last.Outcome "needs_confirmation"}}
       <form method="post" action="/confirm"><button class="primary">Подтвердить и отправить</button></form>
       <span class="muted">или запустите сервис с флагом <code>-confirm</code></span>
     {{end}}
@@ -145,6 +148,30 @@
   </div>
   {{else}}
   <div class="card muted">Проходов ещё не было.</div>
+  {{end}}
+
+  {{end}}
+
+  {{with .Marking}}
+  <h1 class="wh">Маркировка (Честный знак)</h1>
+  <div class="card">
+    <dl class="meta">
+      <dt>Проход</dt><dd>{{t .StartedAt}}{{if .DryRun}} · пробный режим{{end}}</dd>
+      {{with .Message}}<dt>Сообщение</dt><dd>{{.}}</dd>{{end}}
+      {{range .Supplies}}<dt>Поставка склада {{.WarehouseID}}</dt><dd class="mono">{{.ID}} {{.Note}}</dd>{{end}}
+    </dl>
+    {{range .Errors}}<div class="alert error">{{.}}</div>{{end}}
+    <h2>Задания с маркированными товарами ({{len .Orders}})</h2>
+    <table><tr><th>Задание</th><th>Склад</th><th>Артикул</th><th>Размер</th><th>Баркод</th><th>Статус WB</th><th>Что сделано</th><th>Код</th><th>Ошибка</th></tr>
+    {{range .Orders}}<tr><td class="mono">{{.OrderID}}</td><td>{{.WarehouseID}}</td><td>{{.Article}}</td><td>{{.Size}}</td><td class="mono">{{.Barcode}}</td>
+      <td>{{.Status}}</td><td>{{.Action}}</td><td class="mono">{{.Code}}</td><td class="sev-error">{{.Error}}</td></tr>{{end}}
+    </table>
+    <h2>Коды из файла ({{len .Codes}})</h2>
+    <table><tr><th>Строка</th><th>Баркод</th><th>Артикул</th><th>Размер</th><th>Код</th><th>Состояние</th><th>Ошибка</th></tr>
+    {{range .Codes}}<tr><td class="num">{{.Line}}</td><td class="mono">{{.Barcode}}</td><td>{{.Article}}</td><td>{{.Size}}</td><td class="mono">{{.Code}}</td>
+      <td>{{.State}}</td><td class="sev-error">{{.Error}}</td></tr>{{end}}
+    </table>
+  </div>
   {{end}}
 
   <p class="muted">JSON: <a href="/api/status">/api/status</a> · подробный лог запросов к WB: logs/http.log</p>

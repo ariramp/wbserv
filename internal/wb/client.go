@@ -18,6 +18,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -37,8 +38,10 @@ type Options struct {
 	MaxRetries int
 	// BackoffBase for 5xx and network errors: base, 2*base, 4*base... (max 30s).
 	BackoffBase time.Duration
-	// AllowedWarehouse is the only warehouse whose stocks may be read or written.
-	AllowedWarehouse int64
+	// AllowedWarehouse and AllowedWarehouses: the only warehouses whose stocks
+	// may be read or written and whose orders may be changed.
+	AllowedWarehouse  int64
+	AllowedWarehouses []int64
 	// HTTPLog receives every request and response in full (token masked). May be nil.
 	HTTPLog    *slog.Logger
 	HTTPClient *http.Client
@@ -54,7 +57,7 @@ type Client struct {
 	httpLog    *slog.Logger
 	maxRetries int
 	backoff    time.Duration
-	allowedWH  int64
+	allowedWH  map[int64]bool
 	requests   atomic.Int64
 }
 
@@ -75,7 +78,12 @@ func New(opt Options) (*Client, error) {
 		httpLog:    opt.HTTPLog,
 		maxRetries: opt.MaxRetries,
 		backoff:    opt.BackoffBase,
-		allowedWH:  opt.AllowedWarehouse,
+		allowedWH:  map[int64]bool{},
+	}
+	for _, id := range append([]int64{opt.AllowedWarehouse}, opt.AllowedWarehouses...) {
+		if id > 0 {
+			c.allowedWH[id] = true
+		}
 	}
 	if c.hc == nil {
 		c.hc = &http.Client{Timeout: 60 * time.Second}
@@ -180,11 +188,16 @@ func (c *Client) UpdateStocks(ctx context.Context, warehouseID int64, items []St
 }
 
 func (c *Client) checkWarehouse(id int64) error {
-	if c.allowedWH == 0 {
+	if len(c.allowedWH) == 0 {
 		return fmt.Errorf("%w %d: склад для работы не задан", ErrForeignWarehouse, id)
 	}
-	if id != c.allowedWH {
-		return fmt.Errorf("%w %d (разрешён только %d)", ErrForeignWarehouse, id, c.allowedWH)
+	if !c.allowedWH[id] {
+		allowed := make([]string, 0, len(c.allowedWH))
+		for a := range c.allowedWH {
+			allowed = append(allowed, strconv.FormatInt(a, 10))
+		}
+		sort.Strings(allowed)
+		return fmt.Errorf("%w %d (разрешены только %s)", ErrForeignWarehouse, id, strings.Join(allowed, ", "))
 	}
 	return nil
 }

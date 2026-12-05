@@ -25,6 +25,7 @@ import (
 
 	"github.com/ariramp/wbserv/internal/config"
 	"github.com/ariramp/wbserv/internal/logx"
+	"github.com/ariramp/wbserv/internal/marking"
 	"github.com/ariramp/wbserv/internal/notify"
 	"github.com/ariramp/wbserv/internal/status"
 	"github.com/ariramp/wbserv/internal/syncer"
@@ -71,7 +72,7 @@ func run() int {
 
 	client, err := wb.New(wb.Options{
 		Token: cfg.Token, ContentURL: cfg.ContentURL, MarketplaceURL: cfg.MarketplaceURL, CommonURL: cfg.CommonURL,
-		MinInterval: cfg.MinRequestInterval, MaxRetries: cfg.MaxRetries, AllowedWarehouse: cfg.WarehouseID,
+		MinInterval: cfg.MinRequestInterval, MaxRetries: cfg.MaxRetries, AllowedWarehouses: cfg.WarehouseIDs(),
 		HTTPLog: httpLog,
 	})
 	if err != nil {
@@ -83,42 +84,60 @@ func run() int {
 	if cfg.TelegramToken != "" {
 		notifiers = append(notifiers, notify.Telegram{Token: cfg.TelegramToken, ChatID: cfg.TelegramChatID})
 	}
-	store := status.NewStore(status.Info{WarehouseID: cfg.WarehouseID, StocksFile: cfg.StocksFile,
-		Interval: cfg.Interval, DryRun: cfg.DryRun})
-	s := syncer.New(syncer.Options{
-		WarehouseID: cfg.WarehouseID, StocksFile: cfg.StocksFile,
-		FilePolicy: cfg.FilePolicy, MultiBarcode: cfg.MultiBarcode, Settle: cfg.FileSettle,
-		BatchSize: cfg.BatchSize, Verify: cfg.Verify, DryRun: cfg.DryRun,
-		CatalogRefresh: cfg.CatalogRefresh, ReconcileInterval: cfg.ReconcileInterval,
-		StaleAfter: cfg.StaleAfter, MinRowsShare: cfg.MinRowsShare,
-		GuardMaxChangeShare: cfg.GuardMaxChangeShare, GuardMaxZeroShare: cfg.GuardMaxZeroShare,
-		GuardMinItems: cfg.GuardMinItems, BisectBudget: cfg.BisectBudget, PassTimeout: cfg.PassTimeout,
-	}, client, store, notify.Multi{List: notifiers, Log: appLog}, appLog)
+	note := notify.Multi{List: notifiers, Log: appLog}
+	board := &status.Board{}
+	var list []*syncer.Syncer
+	for _, w := range cfg.Warehouses {
+		store := status.NewStore(status.Info{WarehouseID: w.ID, Warehouse: w.Name, StocksFile: cfg.StocksFile,
+			Interval: cfg.Interval, DryRun: cfg.DryRun})
+		board.Stores = append(board.Stores, store)
+		list = append(list, syncer.New(syncer.Options{
+			WarehouseID: w.ID, WarehouseName: w.Name, StocksFile: cfg.StocksFile,
+			FilePolicy: cfg.FilePolicy, MultiBarcode: cfg.MultiBarcode, Settle: cfg.FileSettle,
+			BatchSize: cfg.BatchSize, Verify: cfg.Verify, DryRun: cfg.DryRun,
+			CatalogRefresh: cfg.CatalogRefresh, ReconcileInterval: cfg.ReconcileInterval,
+			StaleAfter: cfg.StaleAfter, MinRowsShare: cfg.MinRowsShare,
+			GuardMaxChangeShare: cfg.GuardMaxChangeShare, GuardMaxZeroShare: cfg.GuardMaxZeroShare,
+			GuardMinItems: cfg.GuardMinItems, BisectBudget: cfg.BisectBudget, PassTimeout: cfg.PassTimeout,
+		}, client, store, note, appLog))
+	}
+	marker := marking.New(marking.Options{
+		CodesFile: cfg.MarkingCodesFile, MarkedVendorCodes: cfg.MarkedVendorCodes, SupplyName: cfg.SupplyName,
+		StateFile: cfg.StateFile, Warehouses: cfg.WarehouseIDs(), DryRun: cfg.DryRun,
+	}, client, board, note, appLog)
+	s := syncer.NewGroup(syncer.GroupOptions{StocksFile: cfg.StocksFile, Settle: cfg.FileSettle,
+		FilePolicy: cfg.FilePolicy, OrdersLookback: cfg.OrdersLookback}, client, list, marker, appLog)
 	if *confirm {
 		s.Confirm()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	appLog.Info("wbserv запущен", "once", *once, "dry_run", cfg.DryRun, "warehouse", cfg.WarehouseID,
+	appLog.Info("wbserv запущен", "once", *once, "dry_run", cfg.DryRun, "warehouses", fmt.Sprint(cfg.Warehouses),
 		"file", cfg.StocksFile, "interval", cfg.Interval.String())
 
 	if *once {
-		rep := s.RunPass(ctx)
-		printReport(os.Stdout, rep)
-		switch rep.Outcome {
-		case status.OutcomeOK, status.OutcomePartial, status.OutcomeDryRun:
-			return exitOK
-		case status.OutcomeConfirm:
-			return exitConfirm
-		case status.OutcomeFile:
-			return exitFile
+		code := exitOK
+		for _, rep := range s.RunPass(ctx) {
+			printReport(os.Stdout, rep)
+			switch rep.Outcome {
+			case status.OutcomeOK, status.OutcomePartial, status.OutcomeDryRun:
+			case status.OutcomeConfirm:
+				code = max(code, exitConfirm)
+			case status.OutcomeFile:
+				code = max(code, exitFile)
+			default:
+				if code == exitOK {
+					code = exitError
+				}
+			}
 		}
-		return exitError
+		printMarking(os.Stdout, board.Marking())
+		return code
 	}
 
 	srv := &http.Server{Addr: cfg.HTTPAddr, ReadHeaderTimeout: 10 * time.Second,
-		Handler: status.Handler(store, status.Actions{
+		Handler: status.Handler(board, status.Actions{
 			Confirm: func() { s.Confirm(); s.Trigger() },
 			RunNow:  s.Trigger,
 		})}
@@ -162,7 +181,11 @@ func printReport(w io.Writer, r *status.Report) {
 		status.OutcomeFile: "файл недоступен — WB не трогали", status.OutcomeConfirm: "ждёт подтверждения",
 		status.OutcomeDryRun: "пробный режим", status.OutcomeWB: "ошибка WB",
 	}
-	fmt.Fprintf(w, "\nПроход: %s", labels[r.Outcome])
+	wh := fmt.Sprint(r.WarehouseID)
+	if r.Warehouse != "" {
+		wh = r.Warehouse + " (" + wh + ")"
+	}
+	fmt.Fprintf(w, "\n=== Склад %s ===\nПроход: %s", wh, labels[r.Outcome])
 	if r.Mode != "" {
 		fmt.Fprintf(w, " (%s)", map[string]string{"reconcile": "сверка с WB", "incremental": "только изменения"}[r.Mode])
 	}
@@ -178,6 +201,8 @@ func printReport(w io.Writer, r *status.Report) {
 		fmt.Fprintf(w, "Размеров под управлением: %d; отличались от WB: %d; обновлено и проверено: %d; не прошли: %d; отложены: %d; ошибка в файле: %d\n",
 			c.Managed, c.Planned, c.Updated, c.Failed, c.NotSent, c.Skipped)
 		fmt.Fprintf(w, "Баркодов файла нет на WB: %d; на складе WB, но нет в файле (не трогаем): %d\n", c.NotOnWB, c.NotInFile)
+		fmt.Fprintf(w, "Сборочные задания: активных (new/confirm) %d, отгруженных или отменённых %d; вычтено из файла %d шт.\n",
+			c.ActiveOrders, c.OtherOrders, c.Reserved)
 	}
 	if p := r.Plan; p != nil {
 		fmt.Fprintf(w, "План: изменить %d из %d размеров, обнулить %d.\n", p.Changes, p.Managed, p.Zeroing)
@@ -199,5 +224,39 @@ func printReport(w io.Writer, r *status.Report) {
 			mark := map[string]string{status.SevError: "НЕ ОБНОВЛЁН", status.SevWarning: "поправка  "}[sev]
 			fmt.Fprintf(w, "  %s  %-14s %-10s %-4s %s\n", mark, i.Barcode, i.VendorCode, i.Size, i.Reason)
 		}
+	}
+}
+
+func printMarking(w io.Writer, r *status.MarkingReport) {
+	if r == nil {
+		return
+	}
+	fmt.Fprintln(w, "\n=== Маркировка (Честный знак) ===")
+	if r.Message != "" {
+		fmt.Fprintln(w, r.Message)
+	}
+	for _, s := range r.Supplies {
+		fmt.Fprintf(w, "Поставка склада %d: %s %s\n", s.WarehouseID, s.ID, s.Note)
+	}
+	for _, o := range r.Orders {
+		fmt.Fprintf(w, "  задание %d  склад %d  %-8s %-4s %-14s %-17s %s", o.OrderID, o.WarehouseID, o.Article, o.Size, o.Barcode, o.Status, o.Action)
+		if o.Code != "" {
+			fmt.Fprintf(w, "  код %s", o.Code)
+		}
+		if o.Error != "" {
+			fmt.Fprintf(w, "  ОШИБКА: %s", o.Error)
+		}
+		fmt.Fprintln(w)
+	}
+	fmt.Fprintln(w, "Коды из файла:")
+	for _, c := range r.Codes {
+		fmt.Fprintf(w, "  строка %d  %-14s %-8s %-4s %s", c.Line, c.Barcode, c.Article, c.Size, c.State)
+		if c.Error != "" {
+			fmt.Fprintf(w, "  ОШИБКА: %s", c.Error)
+		}
+		fmt.Fprintln(w)
+	}
+	if len(r.Errors) > 0 {
+		fmt.Fprintf(w, "Ошибок маркировки: %d (на странице статуса и в уведомлениях)\n", len(r.Errors))
 	}
 }

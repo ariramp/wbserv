@@ -51,3 +51,15 @@ func TestReportsAllProblemsAtOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestWarehousesSetting(t *testing.T) {
+	list, err := parseWarehouses("Основной:156810, Реутов:863112")
+	if err != nil || len(list) != 2 || list[0] != (Warehouse{"Основной", 156810}) || list[1] != (Warehouse{"Реутов", 863112}) {
+		t.Fatalf("got %v, %v", list, err)
+	}
+	for _, bad := range []string{"Основной", "Основной:abc", ":1", "А:1,А:2", "А:1,Б:1"} {
+		if _, err := parseWarehouses(bad); err == nil {
+			t.Errorf("%q: want error", bad)
+		}
+	}
+}

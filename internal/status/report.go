@@ -84,10 +84,16 @@ type Counts struct {
 	NotOnWB   int   `json:"notOnWb"`   // barcodes from the file without a WB card
 	NotInFile int   `json:"notInFile"` // sizes with stock on WB that the file does not mention
 	Requests  int64 `json:"requests"`  // HTTP requests to WB during the pass
+
+	ActiveOrders int `json:"activeOrders"` // new + confirm, not cancelled
+	OtherOrders  int `json:"otherOrders"`  // complete or cancelled: not subtracted
+	Reserved     int `json:"reserved"`     // units subtracted from the file because of active orders
 }
 
 // Report is the result of one pass.
 type Report struct {
+	Warehouse   string      `json:"warehouse,omitempty"`
+	WarehouseID int64       `json:"warehouseId,omitempty"`
 	StartedAt   time.Time   `json:"startedAt"`
 	FinishedAt  time.Time   `json:"finishedAt"`
 	Mode        string      `json:"mode"` // reconcile | incremental
@@ -115,4 +121,46 @@ func (r *Report) IssuesBy(sev string) []ItemIssue {
 		}
 	}
 	return out
+}
+
+// MarkingReport is the result of handling marked orders in one pass.
+type MarkingReport struct {
+	StartedAt time.Time        `json:"startedAt"`
+	DryRun    bool             `json:"dryRun,omitempty"`
+	Message   string           `json:"message,omitempty"`
+	Errors    []string         `json:"errors"`
+	Supplies  []SupplyInfo     `json:"supplies"`
+	Orders    []MarkedOrder    `json:"orders"`
+	Codes     []MarkingCodeRow `json:"codes"`
+}
+
+// SupplyInfo is our supply for marked orders of one warehouse.
+type SupplyInfo struct {
+	WarehouseID int64  `json:"warehouseId"`
+	ID          string `json:"id"`
+	Note        string `json:"note"`
+}
+
+// MarkedOrder is one order of a marked product.
+type MarkedOrder struct {
+	OrderID     int64  `json:"orderId"`
+	WarehouseID int64  `json:"warehouseId"`
+	Article     string `json:"article"`
+	Size        string `json:"size,omitempty"`
+	Barcode     string `json:"barcode"`
+	Status      string `json:"status"`
+	Code        string `json:"code,omitempty"`
+	Action      string `json:"action"`
+	Error       string `json:"error,omitempty"`
+}
+
+// MarkingCodeRow is one code from the codes file.
+type MarkingCodeRow struct {
+	Line    int    `json:"line"`
+	Code    string `json:"code"`
+	Barcode string `json:"barcode"`
+	Article string `json:"article,omitempty"`
+	Size    string `json:"size,omitempty"`
+	State   string `json:"state"`
+	Error   string `json:"error,omitempty"`
 }

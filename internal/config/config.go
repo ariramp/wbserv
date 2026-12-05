@@ -21,6 +21,15 @@ type Config struct {
 	MarketplaceURL string
 	CommonURL      string
 	WarehouseID    int64
+	// Warehouses: name in the stocks file -> WB warehouse id (WB_WAREHOUSES).
+	// Without WB_WAREHOUSES it is one warehouse WB_WAREHOUSE_ID with an empty name.
+	Warehouses []Warehouse
+
+	OrdersLookback    time.Duration
+	MarkedVendorCodes []string
+	MarkingCodesFile  string
+	SupplyName        string
+	StateFile         string
 
 	StocksFile string
 	Interval   time.Duration
@@ -53,6 +62,47 @@ type Config struct {
 
 	TelegramToken  string
 	TelegramChatID string
+}
+
+// Warehouse is one managed WB warehouse.
+type Warehouse struct {
+	Name string // as written in the stocks file; "" for the old two-column format
+	ID   int64
+}
+
+// WarehouseIDs returns ids of all managed warehouses.
+func (c *Config) WarehouseIDs() []int64 {
+	out := make([]int64, len(c.Warehouses))
+	for i, w := range c.Warehouses {
+		out[i] = w.ID
+	}
+	return out
+}
+
+func parseWarehouses(v string) ([]Warehouse, error) {
+	var out []Warehouse
+	seenName, seenID := map[string]bool{}, map[int64]bool{}
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		i := strings.LastIndex(part, ":")
+		if i <= 0 {
+			return nil, fmt.Errorf("WB_WAREHOUSES: «%s» — ожидается Имя:id, например Основной:156810", part)
+		}
+		name := strings.TrimSpace(part[:i])
+		id, err := strconv.ParseInt(strings.TrimSpace(part[i+1:]), 10, 64)
+		if err != nil || id <= 0 || name == "" {
+			return nil, fmt.Errorf("WB_WAREHOUSES: «%s» — ожидается Имя:id, например Основной:156810", part)
+		}
+		if seenName[name] || seenID[id] {
+			return nil, fmt.Errorf("WB_WAREHOUSES: склад «%s» (%d) указан дважды", name, id)
+		}
+		seenName[name], seenID[id] = true, true
+		out = append(out, Warehouse{Name: name, ID: id})
+	}
+	return out, nil
 }
 
 // Load reads the environment and validates it.
@@ -100,6 +150,16 @@ func Load() (*Config, error) {
 
 		TelegramToken:  p.str("TELEGRAM_BOT_TOKEN", ""),
 		TelegramChatID: p.str("TELEGRAM_CHAT_ID", ""),
+
+		OrdersLookback:   p.dur("ORDERS_LOOKBACK", 30*24*time.Hour),
+		MarkingCodesFile: p.str("MARKING_CODES_FILE", "./exchange/marking_codes.txt"),
+		SupplyName:       p.str("SUPPLY_NAME", "wbserv маркировка"),
+		StateFile:        p.str("STATE_FILE", "./logs/state.json"),
+	}
+	for _, v := range strings.Split(p.str("MARKED_VENDOR_CODES", ""), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			c.MarkedVendorCodes = append(c.MarkedVendorCodes, v)
+		}
 	}
 
 	errs := p.errs
@@ -112,8 +172,26 @@ func Load() (*Config, error) {
 	need("WB_CONTENT_URL", c.ContentURL)
 	need("WB_MARKETPLACE_URL", c.MarketplaceURL)
 	need("WB_COMMON_URL", c.CommonURL)
-	if c.WarehouseID <= 0 {
-		errs = append(errs, errors.New("WB_WAREHOUSE_ID не задан: укажите id своего FBS-склада (список складов — в README)"))
+	if whs := p.str("WB_WAREHOUSES", ""); whs != "" {
+		list, err := parseWarehouses(whs)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		c.Warehouses = list
+		if c.WarehouseID > 0 && len(list) > 0 {
+			found := false
+			for _, w := range list {
+				found = found || w.ID == c.WarehouseID
+			}
+			if !found {
+				errs = append(errs, fmt.Errorf("WB_WAREHOUSE_ID=%d нет в WB_WAREHOUSES — уберите WB_WAREHOUSE_ID или добавьте склад", c.WarehouseID))
+			}
+		}
+	} else if c.WarehouseID > 0 {
+		c.Warehouses = []Warehouse{{ID: c.WarehouseID}}
+	}
+	if len(c.Warehouses) == 0 {
+		errs = append(errs, errors.New("склады не заданы: укажите WB_WAREHOUSES=Основной:156810,Реутов:863112 (имя как в колонке «склад» выгрузки) или WB_WAREHOUSE_ID"))
 	}
 	if c.Interval < 10*time.Second {
 		errs = append(errs, errors.New("SYNC_INTERVAL меньше 10s — WB не позволит"))
