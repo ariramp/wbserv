@@ -133,3 +133,64 @@ func hasIssue(f *File, barcode, code string, sev Severity) bool {
 	}
 	return false
 }
+
+func TestWarehouseColumn(t *testing.T) {
+	data := "баркод;склад;остаток\r\n" +
+		"2000000000011;Основной;5\r\n" +
+		"2000000000011;Реутов;7\r\n" + // same barcode on another warehouse: not a duplicate
+		"2000000000028;Основной;3\r\n" +
+		"2000000000028;Основной;4\r\n" + // duplicate within one warehouse
+		"2000000000035;Реутов;н/д\r\n" +
+		"2000000000042;;1\r\n" // no warehouse
+	f, err := Parse([]byte(data), Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.WarehouseNames(); len(got) != 2 || got[0] != "Основной" || got[1] != "Реутов" {
+		t.Fatalf("warehouses = %v", got)
+	}
+	main, reu := f.Part("Основной"), f.Part("Реутов")
+	if main.DataRows != 3 || reu.DataRows != 2 || f.DataRows != 6 {
+		t.Errorf("rows: main %d, reutov %d, all %d", main.DataRows, reu.DataRows, f.DataRows)
+	}
+	if e := main.Entries["2000000000011"]; e == nil || e.Amount != 5 {
+		t.Errorf("main 011 = %+v", e)
+	}
+	if e := reu.Entries["2000000000011"]; e == nil || e.Amount != 7 {
+		t.Errorf("reutov 011 = %+v", e)
+	}
+	if e := main.Entries["2000000000028"]; e == nil || e.Amount != 3 {
+		t.Errorf("main 028 = %+v (want min of duplicates)", e)
+	}
+	if e := reu.Entries["2000000000035"]; e == nil || e.Valid {
+		t.Errorf("reutov н/д must be invalid: %+v", e)
+	}
+	if len(main.Issues) != 1 || main.Issues[0].Code != "duplicate_conflict" {
+		t.Errorf("main issues = %+v", main.Issues)
+	}
+	if len(f.Issues) != 1 || f.Issues[0].Code != "warehouse" {
+		t.Errorf("file issues = %+v", f.Issues)
+	}
+	if len(f.Entries) != 0 {
+		t.Errorf("whole-file entries must be empty with a warehouse column")
+	}
+}
+
+func TestRealExportWithWarehouses(t *testing.T) {
+	f, err := Read("../../exchange/stocks.csv", 0, Policy{})
+	if err != nil {
+		t.Skip("no real export:", err)
+	}
+	if f.Warehouses == nil {
+		t.Skip("old format export")
+	}
+	if n := f.Part("Основной").DataRows; n != 3037 {
+		t.Errorf("Основной rows = %d, want 3037", n)
+	}
+	if n := f.Part("Реутов").DataRows; n != 602 {
+		t.Errorf("Реутов rows = %d, want 602", n)
+	}
+	if e := f.Part("Реутов").Entries["2099808452447"]; e == nil || e.Valid {
+		t.Errorf("Реутов 2099808452447 must be invalid (н/д): %+v", e)
+	}
+}

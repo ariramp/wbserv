@@ -1,5 +1,7 @@
-// Package stockfile reads the warehouse export stocks.csv: two columns,
-// barcode and amount.
+// Package stockfile reads the warehouse export stocks.csv: barcode and
+// amount, optionally with a warehouse column (barcode;warehouse;amount).
+// With a warehouse column every warehouse is a separate part: duplicates and
+// all other rules apply within one warehouse.
 //
 // A single bad row never fails the whole file: every row-level problem
 // becomes an Issue and the barcode is either corrected (negative -> 0,
@@ -69,6 +71,34 @@ type File struct {
 	DataRows int
 	Entries  map[string]*Entry
 	Issues   []Issue
+
+	// Warehouses is set when the file has a warehouse column: name as written
+	// in the file -> its part. Then Entries of the whole file are empty and
+	// Issues hold only problems that belong to no warehouse.
+	Warehouses map[string]*File
+
+	rows  map[string][]row
+	order []string
+}
+
+// Part returns the part of one warehouse with the file's path and times.
+func (f *File) Part(name string) *File {
+	p := f.Warehouses[name]
+	if p == nil {
+		return nil
+	}
+	p.Path, p.Size, p.ModTime = f.Path, f.Size, f.ModTime
+	return p
+}
+
+// WarehouseNames lists warehouse names found in the file, sorted.
+func (f *File) WarehouseNames() []string {
+	out := make([]string, 0, len(f.Warehouses))
+	for n := range f.Warehouses {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Policy says what to do with suspicious values.
@@ -186,11 +216,20 @@ func Parse(data []byte, p Policy) (*File, error) {
 	r.LazyQuotes = true
 	r.TrimLeadingSpace = true
 
-	f := &File{Entries: map[string]*Entry{}}
-	rows := map[string][]row{}
-	var order []string
-	bcCol, amCol := 0, 1
+	f := &File{Entries: map[string]*Entry{}, rows: map[string][]row{}}
+	bcCol, amCol, whCol := 0, 1, -1
 	first := true
+	part := func(wh string) *File {
+		if whCol < 0 {
+			return f
+		}
+		p := f.Warehouses[wh]
+		if p == nil {
+			p = &File{Entries: map[string]*Entry{}, rows: map[string][]row{}}
+			f.Warehouses[wh] = p
+		}
+		return p
+	}
 
 	for {
 		rec, err := r.Read()
@@ -216,50 +255,72 @@ func Parse(data []byte, p Policy) (*File, error) {
 		if first {
 			first = false
 			if isHeader(rec) {
-				bcCol, amCol = headerColumns(rec)
+				bcCol, amCol, whCol = headerColumns(rec)
+				if whCol >= 0 {
+					f.Warehouses = map[string]*File{}
+				}
 				continue
 			}
 		}
 		f.DataRows++
 
-		if len(rec) <= bcCol || len(rec) <= amCol {
+		if len(rec) <= bcCol || len(rec) <= amCol || len(rec) <= whCol {
 			f.add(Issue{Line: line, Raw: strings.Join(rec, string(r.Comma)), Code: "columns", Severity: SevError,
-				Message: "в строке меньше двух колонок"})
+				Message: "в строке не хватает колонок"})
 			continue
 		}
 		bc := cleanCell(rec[bcCol])
 		raw := strings.TrimSpace(rec[amCol])
+		wh := ""
+		if whCol >= 0 {
+			if wh = cleanCell(rec[whCol]); wh == "" {
+				f.add(Issue{Line: line, Barcode: bc, Raw: raw, Code: "warehouse", Severity: SevError,
+					Message: "не указан склад — строку не используем"})
+				continue
+			}
+		}
+		pf := part(wh)
+		if pf != f {
+			pf.DataRows++
+		}
 		if msg := badBarcode(bc); msg != "" {
-			f.add(Issue{Line: line, Barcode: bc, Raw: raw, Code: "barcode", Severity: SevError, Message: msg})
+			pf.add(Issue{Line: line, Barcode: bc, Raw: raw, Code: "barcode", Severity: SevError, Message: msg})
 			continue
 		}
 		amount, iss, ok := parseAmount(raw, p)
 		if iss != nil {
 			iss.Line, iss.Barcode, iss.Raw = line, bc, raw
-			f.add(*iss)
+			pf.add(*iss)
 		}
-		if _, seen := rows[bc]; !seen {
-			order = append(order, bc)
+		if _, seen := pf.rows[bc]; !seen {
+			pf.order = append(pf.order, bc)
 		}
-		rows[bc] = append(rows[bc], row{line: line, raw: raw, amount: amount, ok: ok})
+		pf.rows[bc] = append(pf.rows[bc], row{line: line, raw: raw, amount: amount, ok: ok})
 	}
 
 	if f.DataRows == 0 {
 		return nil, fmt.Errorf("%w: в файле нет строк с данными (только заголовок)", ErrEmpty)
 	}
 
+	parts := []*File{f}
+	for _, n := range f.WarehouseNames() {
+		parts = append(parts, f.Warehouses[n])
+	}
 	valid := 0
-	for _, bc := range order {
-		e := resolve(bc, rows[bc], p, f)
-		f.Entries[bc] = e
-		if e.Valid {
-			valid++
+	for _, pf := range parts {
+		for _, bc := range pf.order {
+			e := resolve(bc, pf.rows[bc], p, pf)
+			pf.Entries[bc] = e
+			if e.Valid {
+				valid++
+			}
 		}
+		pf.rows, pf.order = nil, nil
+		sort.SliceStable(pf.Issues, func(i, j int) bool { return pf.Issues[i].Line < pf.Issues[j].Line })
 	}
 	if valid == 0 {
 		return nil, fmt.Errorf("%w: в файле %d строк, но ни одной корректной", ErrBroken, f.DataRows)
 	}
-	sort.SliceStable(f.Issues, func(i, j int) bool { return f.Issues[i].Line < f.Issues[j].Line })
 	return f, nil
 }
 
@@ -409,8 +470,9 @@ func isHeader(rec []string) bool {
 	return first != "" && !reDigits.MatchString(first) && !reSciNote.MatchString(first)
 }
 
-func headerColumns(rec []string) (bc, am int) {
-	bc, am = -1, -1
+// headerColumns finds the barcode, amount and (optional, -1) warehouse columns.
+func headerColumns(rec []string) (bc, am, wh int) {
+	bc, am, wh = -1, -1, -1
 	for i, h := range rec {
 		h = strings.ToLower(cleanCell(h))
 		switch {
@@ -418,12 +480,14 @@ func headerColumns(rec []string) (bc, am int) {
 			bc = i
 		case am < 0 && containsAny(h, "остат", "amount", "stock", "qty", "кол"):
 			am = i
+		case wh < 0 && containsAny(h, "склад", "warehouse"):
+			wh = i
 		}
 	}
 	if bc < 0 || am < 0 || bc == am {
-		return 0, 1
+		return 0, 1, -1
 	}
-	return bc, am
+	return bc, am, wh
 }
 
 func containsAny(s string, subs ...string) bool {
