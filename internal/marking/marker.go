@@ -145,7 +145,7 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 	}
 
 	// 3. What WB already has: codes attached to our orders.
-	used := map[string]int64{}    // code key -> order
+	used := map[string]int64{}   // code key -> order
 	planned := map[string]bool{} // dry run: codes that would be attached
 	if len(items) > 0 {
 		ids := make([]int64, len(items))
