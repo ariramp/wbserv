@@ -88,6 +88,7 @@ type Counts struct {
 	ActiveOrders int `json:"activeOrders"` // new + confirm, not cancelled
 	OtherOrders  int `json:"otherOrders"`  // complete or cancelled: not subtracted
 	Reserved     int `json:"reserved"`     // units subtracted from the file because of active orders
+	NotReserved  int `json:"notReserved"`  // active orders not subtracted (size not managed, or more orders than stock)
 }
 
 // Report is the result of one pass.

@@ -6,9 +6,11 @@ import (
 	"log/slog"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/ariramp/wbserv/internal/marking"
 	"github.com/ariramp/wbserv/internal/status"
 	"github.com/ariramp/wbserv/internal/wb"
 	"github.com/ariramp/wbserv/internal/wbfake"
@@ -109,5 +111,53 @@ func TestOldFormatWithSeveralWarehousesSendsNothing(t *testing.T) {
 	}
 	if n := fake.Count("PUT", "/api/v3/stocks/"); n != 0 {
 		t.Errorf("%d stock writes", n)
+	}
+}
+
+func TestMarkedOrderStaysSubtractedAfterOurSupply(t *testing.T) {
+	csv := "баркод;склад;остаток\r\n2000000000011;Основной;5\r\n2000000000028;Основной;10\r\n"
+	fake, g, path := newGroupEnv(t, csv)
+	dir := filepath.Dir(path)
+	code := "0102000000000011" + "21SERIAL" + marking.GS + "93tail"
+	writeFile(t, filepath.Join(dir, "codes.txt"), code+"\r\n")
+	board := &status.Board{}
+	g.marker = marking.New(marking.Options{CodesFile: filepath.Join(dir, "codes.txt"), MarkedVendorCodes: []string{"TS-0001"},
+		StateFile: filepath.Join(dir, "state.json"), Warehouses: []int64{ours, foreign}},
+		g.wb, board, &recNotifier{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	fake.AddOrder(wb.Order{ID: 10, WarehouseID: ours, ChrtID: 101, Article: "TS-0001", Skus: []string{"2000000000011"},
+		RequiredMeta: []string{"sgtin"}}, "new", "waiting")
+
+	for pass := 1; pass <= 2; pass++ {
+		reps := g.RunPass(context.Background())
+		if v, _ := fake.Stock(ours, 101); v != 4 {
+			t.Errorf("pass %d: stock = %d, want 5 - 1 marked order = 4", pass, v)
+		}
+		if reps[0].Counts.Reserved != 1 || reps[0].Counts.NotReserved != 0 {
+			t.Errorf("pass %d: counts %+v", pass, reps[0].Counts)
+		}
+	}
+	if o := fake.Order(10); o.Supplier != "confirm" || o.Sgtin != code {
+		t.Errorf("order: %+v", o)
+	}
+}
+
+func TestNotSubtractedOrdersAreReported(t *testing.T) {
+	csv := "баркод;склад;остаток\r\n2000000000011;Основной;1\r\n2000000000028;Основной;10\r\n"
+	fake, g, _ := newGroupEnv(t, csv)
+	fake.AddOrder(wb.Order{ID: 1, WarehouseID: ours, ChrtID: 101}, "new", "waiting")
+	fake.AddOrder(wb.Order{ID: 2, WarehouseID: ours, ChrtID: 101}, "confirm", "waiting")
+	fake.AddOrder(wb.Order{ID: 3, WarehouseID: ours, ChrtID: 401}, "new", "waiting") // OTHER-1: not in the file
+	r := g.RunPass(context.Background())[0]
+	if r.Counts.ActiveOrders != 3 || r.Counts.Reserved != 1 || r.Counts.NotReserved != 2 {
+		t.Errorf("counts %+v", r.Counts)
+	}
+	if i := findIssue(r, 101, "orders", status.SevWarning); i == nil || !strings.Contains(i.Reason, "1, 2") {
+		t.Errorf("no warning for 101 with order ids: %+v", i)
+	}
+	if i := findIssue(r, 401, "orders", status.SevWarning); i == nil || !strings.Contains(i.Reason, "нет в файле") {
+		t.Errorf("no warning for 401: %+v", i)
+	}
+	if v, _ := fake.Stock(ours, 401); v != 0 {
+		t.Errorf("size not in the file was touched: %d", v)
 	}
 }

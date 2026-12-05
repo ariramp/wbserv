@@ -384,17 +384,57 @@ func (s *Syncer) subtractOrders(d desired, rep *status.Report) {
 	snap := s.in.orders
 	active, other := snap.Count(s.opt.WarehouseID)
 	rep.Counts.ActiveOrders, rep.Counts.OtherOrders = active, other
-	for id, n := range snap.Reserved(s.opt.WarehouseID) {
+	byChrt := snap.ActiveByChrt(s.opt.WarehouseID)
+	for _, id := range chrtKeys(byChrt) {
+		list := byChrt[id]
+		n := len(list)
+		ids := joinIDs(list)
 		amt, ok := d.amount[id]
-		if !ok {
+		switch {
+		case id == 0:
+			rep.Counts.NotReserved += n
+			rep.Issues = append(rep.Issues, status.ItemIssue{Severity: status.SevWarning, Stage: "orders", Reason: fmt.Sprintf(
+				"активные задания %s без chrtId — не знаем размер, не вычитаем", ids)})
+			continue
+		case !ok:
+			rep.Counts.NotReserved += n
+			why := "размера нет в файле — его остаток не трогаем"
+			if d.skipped[id] {
+				why = "значение в файле ошибочное — размер не обновляем"
+			}
+			rep.Issues = append(rep.Issues, s.issue(id, status.SevWarning, "orders", fmt.Sprintf(
+				"активные задания %s не вычтены: %s", ids, why), nil, nil))
 			continue
 		}
 		left := max(amt-n, 0)
 		d.amount[id] = left
 		rep.Counts.Reserved += amt - left
+		if amt < n {
+			rep.Counts.NotReserved += n - amt
+			rep.Issues = append(rep.Issues, s.issue(id, status.SevWarning, "orders", fmt.Sprintf(
+				"в файле %d, в активных заданиях %d (%s) — заданий больше, чем товара в файле; на WB 0", amt, n, ids), &left, nil))
+			continue
+		}
 		rep.Issues = append(rep.Issues, s.issue(id, status.SevInfo, "orders", fmt.Sprintf(
-			"в файле %d, в активных сборочных заданиях %d — на WB %d", amt, n, left), &left, nil))
+			"в файле %d, в активных сборочных заданиях %d (%s) — на WB %d", amt, n, ids, left), &left, nil))
 	}
+}
+
+func chrtKeys(m map[int64][]int64) []int64 {
+	out := make([]int64, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+func joinIDs(ids []int64) string {
+	s := make([]string, len(ids))
+	for i, id := range ids {
+		s[i] = fmt.Sprint(id)
+	}
+	return strings.Join(s, ", ")
 }
 
 type desired struct {

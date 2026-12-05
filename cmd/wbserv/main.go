@@ -201,8 +201,8 @@ func printReport(w io.Writer, r *status.Report) {
 		fmt.Fprintf(w, "Размеров под управлением: %d; отличались от WB: %d; обновлено и проверено: %d; не прошли: %d; отложены: %d; ошибка в файле: %d\n",
 			c.Managed, c.Planned, c.Updated, c.Failed, c.NotSent, c.Skipped)
 		fmt.Fprintf(w, "Баркодов файла нет на WB: %d; на складе WB, но нет в файле (не трогаем): %d\n", c.NotOnWB, c.NotInFile)
-		fmt.Fprintf(w, "Сборочные задания: активных (new/confirm) %d, отгруженных или отменённых %d; вычтено из файла %d шт.\n",
-			c.ActiveOrders, c.OtherOrders, c.Reserved)
+		fmt.Fprintf(w, "Сборочные задания: активных (new/confirm) %d, отгруженных или отменённых %d; вычтено из файла %d шт., не вычтено %d (причины — в списке ниже)\n",
+			c.ActiveOrders, c.OtherOrders, c.Reserved, c.NotReserved)
 	}
 	if p := r.Plan; p != nil {
 		fmt.Fprintf(w, "План: изменить %d из %d размеров, обнулить %d.\n", p.Changes, p.Managed, p.Zeroing)

@@ -95,14 +95,24 @@ func Active(s wb.OrderStatus) bool {
 // back than to sell what is already promised.
 func (s *Snapshot) Reserved(warehouseID int64) map[int64]int {
 	out := map[int64]int{}
+	for id, list := range s.ActiveByChrt(warehouseID) {
+		out[id] = len(list)
+	}
+	return out
+}
+
+// ActiveByChrt lists ids of active orders of one warehouse per size
+// (chrtId 0: WB did not say which size).
+func (s *Snapshot) ActiveByChrt(warehouseID int64) map[int64][]int64 {
+	out := map[int64][]int64{}
 	for _, o := range s.Orders {
-		if o.WarehouseID != warehouseID || o.ChrtID == 0 {
+		if o.WarehouseID != warehouseID {
 			continue
 		}
 		if st, ok := s.Status[o.ID]; ok && !Active(st) {
 			continue
 		}
-		out[o.ChrtID]++
+		out[o.ChrtID] = append(out[o.ChrtID], o.ID)
 	}
 	return out
 }
