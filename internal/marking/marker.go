@@ -145,7 +145,8 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 	}
 
 	// 3. What WB already has: codes attached to our orders.
-	used := map[string]int64{} // code key -> order
+	used := map[string]int64{}    // code key -> order
+	planned := map[string]bool{} // dry run: codes that would be attached
 	if len(items) > 0 {
 		ids := make([]int64, len(items))
 		for i, it := range items {
@@ -154,7 +155,7 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 		metas, err := m.wb.OrdersMeta(ctx, ids)
 		if err != nil {
 			rep.Message = "Метаданные заданий не прочитаны (" + err.Error() + ") — ничего не меняем до следующего прохода."
-			m.fillCodes(rep, codes, used, cat)
+			m.fillCodes(rep, codes, used, planned, cat)
 			return
 		}
 		byID := map[int64]wb.OrderMeta{}
@@ -278,6 +279,7 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 		}
 		if m.opt.DryRun {
 			used[Key(c.Value)] = it.o.ID
+			planned[Key(c.Value)] = true
 			row.Code = Display(c.Value)
 			row.Action = joinAction(row.Action, "будет закреплён код")
 			continue
@@ -296,7 +298,7 @@ func (m *Marker) Pass(ctx context.Context, snap *orders.Snapshot, ordersErr erro
 	for _, it := range items {
 		rep.Orders = append(rep.Orders, *it.row)
 	}
-	m.fillCodes(rep, codes, used, cat)
+	m.fillCodes(rep, codes, used, planned, cat)
 	for _, c := range codes {
 		if c.Err != "" {
 			fail("code-"+Key(c.Value), fmt.Sprintf("Код маркировки в строке %d: %s.", c.Line, c.Err))
@@ -366,7 +368,7 @@ func sgtinDetail(m wb.OrderMeta) wb.MetaDetail {
 	return wb.MetaDetail{Key: "sgtin"}
 }
 
-func (m *Marker) fillCodes(rep *status.MarkingReport, codes []Code, used map[string]int64, cat *catalog.Catalog) {
+func (m *Marker) fillCodes(rep *status.MarkingReport, codes []Code, used map[string]int64, planned map[string]bool, cat *catalog.Catalog) {
 	for _, c := range codes {
 		row := status.MarkingCodeRow{Line: c.Line, Code: Display(c.Value), Barcode: c.Barcode, Error: c.Err}
 		if cat != nil {
@@ -375,6 +377,8 @@ func (m *Marker) fillCodes(rep *status.MarkingReport, codes []Code, used map[str
 			}
 		}
 		switch id, ok := used[Key(c.Value)]; {
+		case ok && planned[Key(c.Value)]:
+			row.State = fmt.Sprintf("будет закреплён за заданием %d", id)
 		case ok:
 			row.State = fmt.Sprintf("закреплён за заданием %d", id)
 		case c.Err != "":
