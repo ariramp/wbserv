@@ -113,3 +113,25 @@ func TestValidatesOptions(t *testing.T) {
 		t.Error("empty token accepted")
 	}
 }
+
+func TestOrderWritesOnlyForAllowedWarehouses(t *testing.T) {
+	c, err := wb.New(wb.Options{Token: "x", ContentURL: "http://127.0.0.1:1", MarketplaceURL: "http://127.0.0.1:1",
+		CommonURL: "http://127.0.0.1:1", AllowedWarehouses: []int64{156810, 863112}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for name, err := range map[string]error{
+		"CreateSupply":      func() error { _, err := c.CreateSupply(ctx, 777, "x"); return err }(),
+		"AddOrdersToSupply": c.AddOrdersToSupply(ctx, 777, "WB-GI-1", []int64{1}),
+		"SetSGTIN":          c.SetSGTIN(ctx, 777, 1, "code"),
+		"UpdateStocks":      c.UpdateStocks(ctx, 777, []wb.Stock{{ChrtID: 1, Amount: 1}}),
+	} {
+		if !errors.Is(err, wb.ErrForeignWarehouse) {
+			t.Errorf("%s on a foreign warehouse: %v", name, err)
+		}
+	}
+	if c.Requests() != 0 {
+		t.Errorf("%d requests sent", c.Requests())
+	}
+}

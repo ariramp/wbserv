@@ -47,6 +47,57 @@ type Server struct {
 	rejectAnon  map[int64]bool
 	silent      map[int64]bool
 	calls       []Call
+	orders      []*FakeOrder
+	supplies    map[string][]int64
+}
+
+// FakeOrder is an assembly order with its statuses and attached code.
+type FakeOrder struct {
+	wb.Order
+	Supplier string // new | confirm | complete | cancel
+	WbStatus string // waiting | sorted | canceled | canceled_by_client ...
+	Sgtin    string
+}
+
+// AddOrder adds an assembly order.
+func (s *Server) AddOrder(o wb.Order, supplier, wbStatus string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.orders = append(s.orders, &FakeOrder{Order: o, Supplier: supplier, WbStatus: wbStatus})
+}
+
+// Order returns a copy of an order.
+func (s *Server) Order(id int64) FakeOrder {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, o := range s.orders {
+		if o.ID == id {
+			return *o
+		}
+	}
+	return FakeOrder{}
+}
+
+// SetOrderStatus changes statuses, as WB or the buyer would.
+func (s *Server) SetOrderStatus(id int64, supplier, wbStatus string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, o := range s.orders {
+		if o.ID == id {
+			o.Supplier, o.WbStatus = supplier, wbStatus
+		}
+	}
+}
+
+// Supplies returns supply id -> orders in it.
+func (s *Server) Supplies() map[string][]int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string][]int64{}
+	for k, v := range s.supplies {
+		out[k] = append([]int64(nil), v...)
+	}
+	return out
 }
 
 // New builds a fake with the given catalog.
@@ -62,6 +113,7 @@ func New(token string, cards []wb.Card, warehouses []wb.Warehouse) *Server {
 		rejectNamed: map[int64]string{},
 		rejectAnon:  map[int64]bool{},
 		silent:      map[int64]bool{},
+		supplies:    map[string][]int64{},
 	}
 	for _, w := range warehouses {
 		s.stocks[w.ID] = map[int64]int{}
@@ -152,7 +204,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 		return
 	}
 	path := r.URL.Path
-	if strings.HasPrefix(path, "/api/v3/") && !s.allowMarket(w) {
+	if (strings.HasPrefix(path, "/api/v3/") || strings.HasPrefix(path, "/api/marketplace/")) && !s.allowMarket(w) {
 		return
 	}
 	switch {
@@ -181,8 +233,170 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, body []byte) {
 		default:
 			problem(w, http.StatusMethodNotAllowed, "method not allowed", "")
 		}
+	case path == "/api/v3/orders/new" && r.Method == http.MethodGet:
+		s.listOrders(w, true)
+	case path == "/api/v3/orders" && r.Method == http.MethodGet:
+		s.listOrders(w, false)
+	case path == "/api/v3/orders/status" && r.Method == http.MethodPost:
+		s.orderStatuses(w, body)
+	case path == "/api/marketplace/v3/orders/meta" && r.Method == http.MethodPost:
+		s.ordersMeta(w, body)
+	case path == "/api/v3/supplies" && r.Method == http.MethodPost:
+		s.createSupply(w, body)
+	case strings.HasPrefix(path, "/api/marketplace/v3/supplies/") && strings.HasSuffix(path, "/orders") && r.Method == http.MethodPatch:
+		s.addToSupply(w, strings.TrimSuffix(strings.TrimPrefix(path, "/api/marketplace/v3/supplies/"), "/orders"), body)
+	case strings.HasPrefix(path, "/api/v3/orders/") && strings.HasSuffix(path, "/meta/sgtin") && r.Method == http.MethodPut:
+		id, _ := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(path, "/api/v3/orders/"), "/meta/sgtin"), 10, 64)
+		s.setSgtin(w, id, body)
 	default:
 		problem(w, http.StatusNotFound, "not found", path)
+	}
+}
+
+func (s *Server) listOrders(w http.ResponseWriter, onlyNew bool) {
+	s.mu.Lock()
+	out := []wb.Order{}
+	for _, o := range s.orders {
+		if onlyNew && (o.Supplier != "new" || strings.Contains(o.WbStatus, "cancel")) {
+			continue
+		}
+		x := o.Order
+		if !onlyNew {
+			x.RequiredMeta = nil // like the sandbox: the list has no requiredMeta
+		}
+		out = append(out, x)
+	}
+	s.mu.Unlock()
+	if onlyNew {
+		writeJSON(w, 200, map[string]any{"orders": out})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"orders": out, "next": 0})
+}
+
+func (s *Server) ids(w http.ResponseWriter, body []byte, max int) ([]int64, bool) {
+	var req struct {
+		Orders []int64 `json:"orders"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || len(req.Orders) == 0 || len(req.Orders) > max {
+		problem(w, http.StatusBadRequest, "bad request", fmt.Sprintf("orders: 1..%d", max))
+		return nil, false
+	}
+	return req.Orders, true
+}
+
+func (s *Server) find(id int64) *FakeOrder {
+	for _, o := range s.orders {
+		if o.ID == id {
+			return o
+		}
+	}
+	return nil
+}
+
+func (s *Server) orderStatuses(w http.ResponseWriter, body []byte) {
+	ids, ok := s.ids(w, body, 1000)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	out := []wb.OrderStatus{}
+	for _, id := range ids {
+		if o := s.find(id); o != nil {
+			out = append(out, wb.OrderStatus{ID: id, SupplierStatus: o.Supplier, WbStatus: o.WbStatus})
+		}
+	}
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"orders": out})
+}
+
+func (s *Server) ordersMeta(w http.ResponseWriter, body []byte) {
+	ids, ok := s.ids(w, body, 100)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	out := []wb.OrderMeta{}
+	for _, id := range ids {
+		o := s.find(id)
+		if o == nil {
+			continue
+		}
+		m := wb.OrderMeta{ID: id, MetaDetails: []wb.MetaDetail{}}
+		if o.Requires("sgtin") || o.Sgtin != "" {
+			d := wb.MetaDetail{Key: "sgtin", Decision: "required"}
+			if o.Sgtin != "" {
+				v := o.Sgtin
+				d.Value, d.Decision = &v, "filled"
+			}
+			m.MetaDetails = append(m.MetaDetails, d)
+		}
+		out = append(out, m)
+	}
+	s.mu.Unlock()
+	writeJSON(w, 200, map[string]any{"orders": out})
+}
+
+func (s *Server) createSupply(w http.ResponseWriter, body []byte) {
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req.Name == "" {
+		problem(w, http.StatusBadRequest, "bad request", "name is required")
+		return
+	}
+	s.mu.Lock()
+	id := fmt.Sprintf("WB-GI-%d", 1000+len(s.supplies))
+	s.supplies[id] = []int64{}
+	s.mu.Unlock()
+	writeJSON(w, 201, map[string]string{"id": id})
+}
+
+func (s *Server) addToSupply(w http.ResponseWriter, supply string, body []byte) {
+	ids, ok := s.ids(w, body, 100)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.supplies[supply]; !exists {
+		problem(w, http.StatusNotFound, "not found", "supply not found")
+		return
+	}
+	for _, id := range ids {
+		if o := s.find(id); o == nil || o.Supplier != "new" {
+			problem(w, http.StatusConflict, "conflict", fmt.Sprintf("order %d cannot be added", id))
+			return
+		}
+	}
+	for _, id := range ids {
+		s.find(id).Supplier = "confirm"
+		s.supplies[supply] = append(s.supplies[supply], id)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) setSgtin(w http.ResponseWriter, id int64, body []byte) {
+	var req struct {
+		Sgtins []string `json:"sgtins"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || len(req.Sgtins) != 1 {
+		problem(w, http.StatusBadRequest, "bad request", "sgtins: one code")
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o := s.find(id)
+	switch {
+	case o == nil:
+		problem(w, http.StatusNotFound, "not found", "order not found")
+	case o.Supplier != "confirm":
+		problem(w, http.StatusConflict, "conflict", "order must be in confirm status")
+	case o.Sgtin != "":
+		problem(w, http.StatusConflict, "conflict", "sgtin is already set")
+	default:
+		o.Sgtin = req.Sgtins[0]
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
